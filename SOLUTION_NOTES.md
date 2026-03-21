@@ -1,0 +1,69 @@
+# Solution Notes
+
+## What this project is about
+This project is a backend analytics pipeline that translates natural-language questions into SQLite queries over a single table containing gaming and mental health survey data, executes those queries, and then synthesizes a human-readable answer from the returned rows.
+
+In practical terms, the assignment is testing whether the system can behave like a production-quality analytics assistant:
+- turn user questions into safe and accurate SQL,
+- run reliably against a local SQLite dataset,
+- explain results clearly,
+- expose observability and efficiency data,
+- and stay robust when prompts are invalid, ambiguous, or outside the schema.
+
+## What I changed
+- Implemented token accounting in the OpenRouter client so prompt, completion, and total token usage are tracked.
+- Replaced placeholder SQL validation with a concrete safety policy for analytics-only queries.
+- Added structured logging, request correlation, and lightweight pipeline metrics.
+- Added deterministic quality guards for unanswerable prompts, empty answers, and schema-related SQL failures.
+- Fixed the benchmark script to use the dataclass output contract correctly.
+- Refactored the code into clean architecture layers:
+  - domain: SQL safety policy
+  - application: validation, answer quality, metrics, orchestration use case
+  - ports: LLM and database interfaces
+  - infrastructure: SQLite executor, logging adapter, LLM compatibility adapter
+  - facade: compatibility-preserving `src/pipeline.py`
+- Added focused unit tests for core behavior without depending on live LLM calls.
+
+## Why I changed it
+- The baseline did not fully satisfy the assignment hard requirements because token counting and robust SQL validation were still TODOs.
+- Observability and failure handling were too weak for a production-readiness submission.
+- The original orchestration concentrated too many responsibilities in one module, which is not a strong architecture signal for a senior or staff-level assessment.
+- The refactor makes the system easier to extend, test, and defend from an engineering-judgment perspective.
+
+## Measured impact
+### Verified locally in this environment
+- Focused regression suite passes:
+  - `python3 -m unittest tests/test_phase1_core.py tests/test_phase2_pipeline_observability.py tests/test_phase3_quality_efficiency.py`
+
+### Benchmark status
+Before/after end-to-end benchmark numbers were not measured in this environment because the full benchmark requires:
+- the Kaggle dataset loaded into `data/`,
+- installed runtime dependencies including `pandas`,
+- and a valid `OPENROUTER_API_KEY`.
+
+Once the environment is provisioned, run:
+
+```bash
+python3 -m pip install -r requirements.txt
+python3 scripts/gaming_csv_to_db.py
+python3 -m unittest discover -s tests -p "test_public.py"
+python3 scripts/benchmark.py --runs 3
+```
+
+Recommended benchmark reporting format:
+- baseline avg / p50 / p95 / success rate
+- optimized avg / p50 / p95 / success rate
+- average tokens per request
+- average LLM calls per request
+
+## Tradeoffs
+- SQL validation is intentionally conservative. It reduces risk and improves explainability, but it may reject some complex yet valid analytical queries.
+- Answer-quality fallback logic prioritizes deterministic behavior over stylistic richness when the LLM output is weak.
+- Metrics are currently in-memory and request-local, which is appropriate for the assignment but not sufficient for a distributed production deployment.
+
+## Next steps
+- Add schema introspection and column-aware SQL validation.
+- Add retry/backoff and provider timeout strategy for LLM calls.
+- Export metrics to a real monitoring backend.
+- Add semantic validation for aggregate questions versus returned result shape.
+- Implement optional multi-turn follow-up support if desired.
