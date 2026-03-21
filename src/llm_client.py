@@ -10,6 +10,46 @@ from src.types import SQLGenerationOutput, AnswerGenerationOutput
 DEFAULT_MODEL = "openai/gpt-5-nano"
 
 
+def _safe_int(value: Any) -> int:
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return 0
+    return parsed if parsed >= 0 else 0
+
+
+def _read_usage_value(usage: Any, key: str) -> Any:
+    if usage is None:
+        return None
+    if isinstance(usage, dict):
+        return usage.get(key)
+    return getattr(usage, key, None)
+
+
+def _extract_usage_stats(response: Any) -> dict[str, int]:
+    usage = getattr(response, "usage", None)
+    if usage is None and isinstance(response, dict):
+        usage = response.get("usage")
+
+    prompt_tokens = _safe_int(_read_usage_value(usage, "prompt_tokens"))
+    if prompt_tokens == 0:
+        prompt_tokens = _safe_int(_read_usage_value(usage, "input_tokens"))
+
+    completion_tokens = _safe_int(_read_usage_value(usage, "completion_tokens"))
+    if completion_tokens == 0:
+        completion_tokens = _safe_int(_read_usage_value(usage, "output_tokens"))
+
+    total_tokens = _safe_int(_read_usage_value(usage, "total_tokens"))
+    if total_tokens == 0:
+        total_tokens = prompt_tokens + completion_tokens
+
+    return {
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "total_tokens": total_tokens,
+    }
+
+
 class OpenRouterLLMClient:
     """LLM client using the OpenRouter SDK for chat completions."""
 
@@ -33,8 +73,11 @@ class OpenRouterLLMClient:
             stream=False,
         )
 
-        # TODO: Implement token counting here
-        # Required for efficiency evaluation - see README.md for details.
+        usage_stats = _extract_usage_stats(res)
+        self._stats["llm_calls"] += 1
+        self._stats["prompt_tokens"] += usage_stats["prompt_tokens"]
+        self._stats["completion_tokens"] += usage_stats["completion_tokens"]
+        self._stats["total_tokens"] += usage_stats["total_tokens"]
 
         choices = getattr(res, "choices", None) or []
         if not choices:
