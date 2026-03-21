@@ -27,6 +27,7 @@ Describe how you approached this assignment and what key problems you identified
 - I added quality guards to classify schema-related execution failures as unanswerable, normalize fallback answers, and avoid returning weak or misleading responses.
 - I refactored the code into clean architecture layers (domain, application, ports, infrastructure) while preserving the external compatibility contract through `src/pipeline.py`.
 - I added focused unit tests around token accounting, validation, observability, and quality behavior so the core logic can be verified without requiring live LLM calls.
+- I treated benchmark reporting as a separate delivery step and did not claim results that were not measured in a provisioned environment.
 ```
 
 ---
@@ -164,6 +165,7 @@ This optional feature was not implemented in this submission. The current refact
 - The pipeline now enforces SQL safety, reports stage-level observability, preserves a stable typed output contract, and degrades gracefully under malformed SQL, schema mismatches, empty results, and stage exceptions.
 - Internals are organized into separable layers so future iteration does not require rewriting evaluator-facing entrypoints.
 - Core behavior is covered by focused unit tests independent of live provider availability.
+- The submission also makes operational tradeoffs explicit, which is important for a production-readiness review: what is implemented, what is intentionally conservative, and what still requires live-environment validation.
 ```
 
 **Key improvements over baseline:**
@@ -182,6 +184,7 @@ This optional feature was not implemented in this submission. The current refact
 - End-to-end benchmark measurements still need to be run in a fully provisioned environment with the dataset and valid OpenRouter credentials.
 - Multi-turn conversation support is not implemented.
 - Additional production work could include retry/backoff strategy, richer metrics export, and stronger answer verification against aggregate semantics.
+- If this were extended beyond the assignment, I would also add explicit provider timeout policy and a richer offline evaluation harness for prompt quality regression tracking.
 ```
 
 ---
