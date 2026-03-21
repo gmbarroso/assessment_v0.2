@@ -1,14 +1,19 @@
 from __future__ import annotations
 
+import logging
 import sqlite3
 import time
 import re
+import uuid
 from pathlib import Path
+from typing import Any
 
 from src.llm_client import OpenRouterLLMClient, build_default_llm_client
 from src.types import (
+    AnswerGenerationOutput,
     SQLValidationOutput,
     SQLExecutionOutput,
+    SQLGenerationOutput,
     PipelineOutput,
 )
 
@@ -19,6 +24,46 @@ DEFAULT_DB_PATH = BASE_DIR / "data" / "gaming_mental_health.sqlite"
 
 class SQLValidationError(Exception):
     pass
+
+
+LOGGER = logging.getLogger("analytics_pipeline")
+
+
+class PipelineMetrics:
+    def __init__(self) -> None:
+        self._counters: dict[str, int] = {
+            "runs_total": 0,
+            "runs_success": 0,
+            "runs_unanswerable": 0,
+            "runs_invalid_sql": 0,
+            "runs_error": 0,
+        }
+        self._timings: dict[str, list[float]] = {
+            "sql_generation_ms": [],
+            "sql_validation_ms": [],
+            "sql_execution_ms": [],
+            "answer_generation_ms": [],
+            "total_ms": [],
+        }
+
+    def record(self, status: str, timings: dict[str, float]) -> None:
+        self._counters["runs_total"] += 1
+        counter_key = f"runs_{status}"
+        if counter_key in self._counters:
+            self._counters[counter_key] += 1
+        for key, value in timings.items():
+            if key in self._timings:
+                self._timings[key].append(float(value))
+
+    def snapshot(self) -> dict[str, Any]:
+        averages = {
+            key: (sum(values) / len(values) if values else 0.0)
+            for key, values in self._timings.items()
+        }
+        return {
+            "counters": dict(self._counters),
+            "avg_timings_ms": averages,
+        }
 
 
 class SQLValidator:
@@ -159,36 +204,158 @@ class AnalyticsPipeline:
         self.db_path = Path(db_path)
         self.llm = llm_client or build_default_llm_client()
         self.executor = SQLiteExecutor(self.db_path)
+        self.metrics = PipelineMetrics()
+
+    @staticmethod
+    def _log_stage(event: str, request_id: str, stage: str, **kwargs: Any) -> None:
+        payload: dict[str, Any] = {
+            "event": event,
+            "request_id": request_id,
+            "stage": stage,
+        }
+        payload.update(kwargs)
+        LOGGER.info(payload)
+
+    @staticmethod
+    def _status_from_outputs(
+        sql_gen_output: SQLGenerationOutput,
+        validation_output: SQLValidationOutput,
+        execution_output: SQLExecutionOutput,
+        answer_output: AnswerGenerationOutput,
+        sql: str | None,
+    ) -> str:
+        if not validation_output.is_valid:
+            return "invalid_sql"
+        if execution_output.error:
+            return "error"
+        if sql_gen_output.sql is None:
+            return "unanswerable"
+        if answer_output.error:
+            return "error"
+        if sql is None:
+            return "unanswerable"
+        return "success"
 
     def run(self, question: str, request_id: str | None = None) -> PipelineOutput:
         start = time.perf_counter()
+        run_request_id = request_id or str(uuid.uuid4())
+
+        self._log_stage("pipeline_started", run_request_id, "pipeline", question=question)
+
+        sql_gen_output = SQLGenerationOutput(
+            sql=None,
+            timing_ms=0.0,
+            llm_stats={"llm_calls": 0, "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "model": "unknown"},
+            error=None,
+        )
+        validation_output = SQLValidationOutput(is_valid=False, validated_sql=None, error="Validation not executed", timing_ms=0.0)
+        execution_output = SQLExecutionOutput(rows=[], row_count=0, timing_ms=0.0, error="Execution not executed")
+        answer_output = AnswerGenerationOutput(
+            answer="I cannot answer this with the available table and schema. Please rephrase using known survey fields.",
+            timing_ms=0.0,
+            llm_stats={"llm_calls": 0, "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "model": "unknown"},
+            error=None,
+        )
+        sql: str | None = None
+        rows: list[dict[str, Any]] = []
 
         # Stage 1: SQL Generation
-        sql_gen_output = self.llm.generate_sql(question, {})
-        sql = sql_gen_output.sql
+        try:
+            sql_gen_output = self.llm.generate_sql(question, {})
+            sql = sql_gen_output.sql
+            self._log_stage(
+                "stage_completed",
+                run_request_id,
+                "sql_generation",
+                timing_ms=sql_gen_output.timing_ms,
+                has_sql=sql is not None,
+                error=sql_gen_output.error,
+            )
+        except Exception as exc:
+            sql_gen_output = SQLGenerationOutput(
+                sql=None,
+                timing_ms=0.0,
+                llm_stats={"llm_calls": 0, "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "model": getattr(self.llm, "model", "unknown")},
+                error=f"SQL generation failed: {exc}",
+            )
+            self._log_stage("stage_failed", run_request_id, "sql_generation", error=sql_gen_output.error)
 
         # Stage 2: SQL Validation
-        validation_output = SQLValidator.validate(sql)
-        if not validation_output.is_valid:
+        try:
+            validation_output = SQLValidator.validate(sql)
+            if not validation_output.is_valid:
+                sql = None
+            else:
+                sql = validation_output.validated_sql
+            self._log_stage(
+                "stage_completed",
+                run_request_id,
+                "sql_validation",
+                timing_ms=validation_output.timing_ms,
+                is_valid=validation_output.is_valid,
+                error=validation_output.error,
+            )
+        except Exception as exc:
+            validation_output = SQLValidationOutput(
+                is_valid=False,
+                validated_sql=None,
+                error=f"SQL validation failed: {exc}",
+                timing_ms=0.0,
+            )
             sql = None
+            self._log_stage("stage_failed", run_request_id, "sql_validation", error=validation_output.error)
 
         # Stage 3: SQL Execution
-        execution_output = self.executor.run(sql)
-        rows = execution_output.rows
+        try:
+            execution_output = self.executor.run(sql)
+            rows = execution_output.rows
+            self._log_stage(
+                "stage_completed",
+                run_request_id,
+                "sql_execution",
+                timing_ms=execution_output.timing_ms,
+                row_count=execution_output.row_count,
+                error=execution_output.error,
+            )
+        except Exception as exc:
+            execution_output = SQLExecutionOutput(
+                rows=[],
+                row_count=0,
+                timing_ms=0.0,
+                error=f"SQL execution failed: {exc}",
+            )
+            rows = []
+            self._log_stage("stage_failed", run_request_id, "sql_execution", error=execution_output.error)
 
         # Stage 4: Answer Generation
-        answer_output = self.llm.generate_answer(question, sql, rows)
+        try:
+            answer_output = self.llm.generate_answer(question, sql, rows)
+            self._log_stage(
+                "stage_completed",
+                run_request_id,
+                "answer_generation",
+                timing_ms=answer_output.timing_ms,
+                has_answer=bool(answer_output.answer),
+                error=answer_output.error,
+            )
+        except Exception as exc:
+            model_name = getattr(self.llm, "model", "unknown")
+            answer_output = AnswerGenerationOutput(
+                answer="Error generating answer. Please try again.",
+                timing_ms=0.0,
+                llm_stats={"llm_calls": 0, "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "model": model_name},
+                error=f"Answer generation failed: {exc}",
+            )
+            self._log_stage("stage_failed", run_request_id, "answer_generation", error=answer_output.error)
 
         # Determine status
-        status = "success"
-        if sql_gen_output.sql is None and sql_gen_output.error:
-            status = "unanswerable"
-        elif not validation_output.is_valid:
-            status = "invalid_sql"
-        elif execution_output.error:
-            status = "error"
-        elif sql is None:
-            status = "unanswerable"
+        status = self._status_from_outputs(
+            sql_gen_output=sql_gen_output,
+            validation_output=validation_output,
+            execution_output=execution_output,
+            answer_output=answer_output,
+            sql=sql,
+        )
 
         # Build timings aggregate
         timings = {
@@ -207,6 +374,9 @@ class AnalyticsPipeline:
             "total_tokens": sql_gen_output.llm_stats.get("total_tokens", 0) + answer_output.llm_stats.get("total_tokens", 0),
             "model": sql_gen_output.llm_stats.get("model", "unknown"),
         }
+
+        self.metrics.record(status=status, timings=timings)
+        self._log_stage("pipeline_finished", run_request_id, "pipeline", status=status, timings=timings)
 
         return PipelineOutput(
             status=status,
