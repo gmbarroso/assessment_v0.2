@@ -109,9 +109,14 @@ class OpenRouterLLMClient:
         system_prompt = (
             "You are a SQL assistant. "
             "Generate SQLite SELECT queries from natural language questions. "
-            "Return your response in a format that can be parsed to extract the SQL."
+            "Return strict JSON as {\"sql\": \"...\"}. "
+            "Use only one SELECT statement against gaming_mental_health."
         )
-        user_prompt = f"Context: {context}\n\nQuestion: {question}\n\nGenerate a SQL query to answer this question."
+        user_prompt = (
+            f"Question: {question}\n"
+            f"Context: {json.dumps(context, separators=(',', ':'))}\n"
+            "Output JSON only."
+        )
 
         start = time.perf_counter()
         error = None
@@ -121,7 +126,7 @@ class OpenRouterLLMClient:
             text = self._chat(
                 messages=[{"role": "system", "content": system_prompt}, {"role": "user", "content": user_prompt}],
                 temperature=0.0,
-                max_tokens=240,
+                max_tokens=160,
             )
             sql = self._extract_sql(text)
         except Exception as exc:
@@ -160,8 +165,8 @@ class OpenRouterLLMClient:
         )
         user_prompt = (
             f"Question:\n{question}\n\nSQL:\n{sql}\n\n"
-            f"Rows (JSON):\n{json.dumps(rows[:30], ensure_ascii=True)}\n\n"
-            "Write a concise answer in plain English."
+            f"Rows (JSON):\n{json.dumps(rows[:20], ensure_ascii=True, separators=(',', ':'))}\n\n"
+            "Write a concise answer in plain English. If insufficient data, explicitly say you cannot answer."
         )
 
         start = time.perf_counter()
@@ -171,8 +176,8 @@ class OpenRouterLLMClient:
         try:
             answer = self._chat(
                 messages=[{"role": "system", "content": system_prompt}, {"role": "user", "content": user_prompt}],
-                temperature=0.2,
-                max_tokens=220,
+                temperature=0.1,
+                max_tokens=160,
             )
         except Exception as exc:
             error = str(exc)

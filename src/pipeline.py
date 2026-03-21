@@ -226,6 +226,8 @@ class AnalyticsPipeline:
     ) -> str:
         if not validation_output.is_valid:
             return "invalid_sql"
+        if execution_output.error and AnalyticsPipeline._is_unanswerable_execution_error(execution_output.error):
+            return "unanswerable"
         if execution_output.error:
             return "error"
         if sql_gen_output.sql is None:
@@ -235,6 +237,57 @@ class AnalyticsPipeline:
         if sql is None:
             return "unanswerable"
         return "success"
+
+    @staticmethod
+    def _is_unanswerable_execution_error(error: str | None) -> bool:
+        if not error:
+            return False
+        lowered = error.lower()
+        return any(
+            marker in lowered
+            for marker in (
+                "no such column",
+                "no such table",
+                "no such function",
+                "misuse of aggregate",
+                "ambiguous column name",
+            )
+        )
+
+    @staticmethod
+    def _fallback_answer_from_rows(rows: list[dict[str, Any]]) -> str:
+        if not rows:
+            return "Query executed, but no rows were returned."
+        first_row = rows[0]
+        if len(first_row) == 1:
+            key, value = next(iter(first_row.items()))
+            return f"Based on the query result, {key} is {value}."
+        preview = ", ".join(f"{key}={value}" for key, value in first_row.items())
+        return f"Top result row: {preview}."
+
+    @staticmethod
+    def _apply_answer_quality_guards(
+        status: str,
+        answer_output: AnswerGenerationOutput,
+        rows: list[dict[str, Any]],
+    ) -> AnswerGenerationOutput:
+        answer_text = (answer_output.answer or "").strip()
+        if status in {"unanswerable", "invalid_sql"}:
+            required = "I cannot answer this with the available table and schema. Please rephrase using known survey fields."
+            if "cannot answer" not in answer_text.lower():
+                answer_text = required
+        elif status == "success" and not answer_text:
+            answer_text = AnalyticsPipeline._fallback_answer_from_rows(rows)
+        elif status == "success" and answer_text.lower().startswith("error generating answer"):
+            answer_text = AnalyticsPipeline._fallback_answer_from_rows(rows)
+
+        return AnswerGenerationOutput(
+            answer=answer_text,
+            timing_ms=answer_output.timing_ms,
+            llm_stats=answer_output.llm_stats,
+            intermediate_outputs=answer_output.intermediate_outputs,
+            error=answer_output.error,
+        )
 
     def run(self, question: str, request_id: str | None = None) -> PipelineOutput:
         start = time.perf_counter()
@@ -329,7 +382,10 @@ class AnalyticsPipeline:
 
         # Stage 4: Answer Generation
         try:
-            answer_output = self.llm.generate_answer(question, sql, rows)
+            sql_for_answer = sql
+            if execution_output.error and self._is_unanswerable_execution_error(execution_output.error):
+                sql_for_answer = None
+            answer_output = self.llm.generate_answer(question, sql_for_answer, rows)
             self._log_stage(
                 "stage_completed",
                 run_request_id,
@@ -355,6 +411,11 @@ class AnalyticsPipeline:
             execution_output=execution_output,
             answer_output=answer_output,
             sql=sql,
+        )
+        answer_output = self._apply_answer_quality_guards(
+            status=status,
+            answer_output=answer_output,
+            rows=rows,
         )
 
         # Build timings aggregate
