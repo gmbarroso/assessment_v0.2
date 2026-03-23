@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import unittest
 
-from src.llm_client import _extract_usage_stats
+from src.llm_client import OpenRouterLLMClient, _content_to_text, _extract_usage_stats
 from src.pipeline import SQLValidator
 
 
@@ -61,10 +61,38 @@ class Phase1CoreTests(unittest.TestCase):
         self.assertFalse(result.is_valid)
         self.assertIn("single sql statement", (result.error or "").lower())
 
-    def test_sql_validator_rejects_queries_without_allowed_table(self) -> None:
+    def test_sql_validator_allows_safe_select_without_from_clause(self) -> None:
         result = SQLValidator.validate("SELECT 1")
-        self.assertFalse(result.is_valid)
-        self.assertIn("must reference", (result.error or "").lower())
+        self.assertTrue(result.is_valid)
+        self.assertIsNone(result.error)
+
+    def test_extract_sql_from_markdown_code_fence(self) -> None:
+        raw = """Here is your query:\n```sql\nSELECT COUNT(*) AS total FROM gaming_mental_health;\n```"""
+        sql = OpenRouterLLMClient._extract_sql(raw)
+        self.assertEqual(sql, "SELECT COUNT(*) AS total FROM gaming_mental_health;")
+
+    def test_extract_sql_from_verbose_text(self) -> None:
+        raw = "Use this SQL:\nSELECT age, AVG(addiction_level) FROM gaming_mental_health GROUP BY age LIMIT 5;\nThis answers the question."
+        sql = OpenRouterLLMClient._extract_sql(raw)
+        self.assertEqual(sql, "SELECT age, AVG(addiction_level) FROM gaming_mental_health GROUP BY age LIMIT 5;")
+
+    def test_extract_sql_from_json(self) -> None:
+        raw = '{"sql": "SELECT 1;"}'
+        sql = OpenRouterLLMClient._extract_sql(raw)
+        self.assertEqual(sql, "SELECT 1;")
+
+    def test_content_to_text_supports_block_list(self) -> None:
+        content = [
+            {"type": "text", "text": "SELECT 1;"},
+            {"type": "text", "text": ""},
+        ]
+        text = _content_to_text(content)
+        self.assertEqual(text, "SELECT 1;")
+
+    def test_content_to_text_supports_dict(self) -> None:
+        content = {"text": "SELECT 2;"}
+        text = _content_to_text(content)
+        self.assertEqual(text, "SELECT 2;")
 
 
 if __name__ == "__main__":

@@ -85,14 +85,6 @@ class SQLSafetyPolicy:
                     timing_ms=(time.perf_counter() - start) * 1000,
                 )
 
-        if cls.ALLOWED_TABLE.lower() not in lowered:
-            return SQLValidationOutput(
-                is_valid=False,
-                validated_sql=None,
-                error=f"SQL must reference the '{cls.ALLOWED_TABLE}' table",
-                timing_ms=(time.perf_counter() - start) * 1000,
-            )
-
         return SQLValidationOutput(
             is_valid=True,
             validated_sql=normalized,

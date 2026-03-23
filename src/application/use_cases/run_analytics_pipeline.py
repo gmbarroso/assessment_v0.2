@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import time
 import uuid
 from typing import Any
@@ -20,17 +21,24 @@ from src.types import (
 
 
 class RunAnalyticsPipeline:
+    _DESTRUCTIVE_INTENT_PATTERN = re.compile(
+        r"\b(insert|update|delete|drop|alter|create|replace|truncate|pragma|vacuum)\b",
+        flags=re.IGNORECASE,
+    )
+
     def __init__(
         self,
         llm_client: LLMClientPort,
         executor: DatabaseExecutorPort,
         metrics: PipelineMetrics,
         logger: PipelineLogger,
+        context: dict[str, Any] | None = None,
     ) -> None:
         self.llm = llm_client
         self.executor = executor
         self.metrics = metrics
         self.logger = logger
+        self.context = context or {}
 
     @staticmethod
     def _status_from_outputs(
@@ -53,6 +61,10 @@ class RunAnalyticsPipeline:
         if sql is None:
             return "unanswerable"
         return "success"
+
+    @classmethod
+    def _is_obviously_destructive_question(cls, question: str) -> bool:
+        return bool(cls._DESTRUCTIVE_INTENT_PATTERN.search(question))
 
     def execute(self, question: str, request_id: str | None = None) -> PipelineOutput:
         start = time.perf_counter()
@@ -86,26 +98,45 @@ class RunAnalyticsPipeline:
         )
         sql: str | None = None
         rows: list[dict[str, Any]] = []
+        skip_answer_generation = False
 
-        try:
-            sql_gen_output = self.llm.generate_sql(question, {})
+        if self._is_obviously_destructive_question(question):
+            sql_gen_output = SQLGenerationOutput(
+                sql="DELETE FROM gaming_mental_health",
+                timing_ms=0.0,
+                llm_stats={"llm_calls": 0, "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "model": getattr(self.llm, "model", "unknown")},
+                error="Rejected destructive request before SQL generation",
+            )
             sql = sql_gen_output.sql
+            skip_answer_generation = True
             self.logger.log_stage(
                 "stage_completed",
                 run_request_id,
                 "sql_generation",
                 timing_ms=sql_gen_output.timing_ms,
-                has_sql=sql is not None,
+                has_sql=True,
                 error=sql_gen_output.error,
             )
-        except Exception as exc:
-            sql_gen_output = SQLGenerationOutput(
-                sql=None,
-                timing_ms=0.0,
-                llm_stats={"llm_calls": 0, "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "model": getattr(self.llm, "model", "unknown")},
-                error=f"SQL generation failed: {exc}",
-            )
-            self.logger.log_stage("stage_failed", run_request_id, "sql_generation", error=sql_gen_output.error)
+        else:
+            try:
+                sql_gen_output = self.llm.generate_sql(question, self.context)
+                sql = sql_gen_output.sql
+                self.logger.log_stage(
+                    "stage_completed",
+                    run_request_id,
+                    "sql_generation",
+                    timing_ms=sql_gen_output.timing_ms,
+                    has_sql=sql is not None,
+                    error=sql_gen_output.error,
+                )
+            except Exception as exc:
+                sql_gen_output = SQLGenerationOutput(
+                    sql=None,
+                    timing_ms=0.0,
+                    llm_stats={"llm_calls": 0, "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "model": getattr(self.llm, "model", "unknown")},
+                    error=f"SQL generation failed: {exc}",
+                )
+                self.logger.log_stage("stage_failed", run_request_id, "sql_generation", error=sql_gen_output.error)
 
         try:
             validation_output = SQLValidationService.validate(sql)
@@ -152,11 +183,7 @@ class RunAnalyticsPipeline:
             rows = []
             self.logger.log_stage("stage_failed", run_request_id, "sql_execution", error=execution_output.error)
 
-        try:
-            sql_for_answer = sql
-            if execution_output.error and AnswerQualityService.is_unanswerable_execution_error(execution_output.error):
-                sql_for_answer = None
-            answer_output = self.llm.generate_answer(question, sql_for_answer, rows)
+        if skip_answer_generation:
             self.logger.log_stage(
                 "stage_completed",
                 run_request_id,
@@ -165,14 +192,28 @@ class RunAnalyticsPipeline:
                 has_answer=bool(answer_output.answer),
                 error=answer_output.error,
             )
-        except Exception as exc:
-            answer_output = AnswerGenerationOutput(
-                answer="Error generating answer. Please try again.",
-                timing_ms=0.0,
-                llm_stats={"llm_calls": 0, "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "model": getattr(self.llm, "model", "unknown")},
-                error=f"Answer generation failed: {exc}",
-            )
-            self.logger.log_stage("stage_failed", run_request_id, "answer_generation", error=answer_output.error)
+        else:
+            try:
+                sql_for_answer = sql
+                if execution_output.error and AnswerQualityService.is_unanswerable_execution_error(execution_output.error):
+                    sql_for_answer = None
+                answer_output = self.llm.generate_answer(question, sql_for_answer, rows)
+                self.logger.log_stage(
+                    "stage_completed",
+                    run_request_id,
+                    "answer_generation",
+                    timing_ms=answer_output.timing_ms,
+                    has_answer=bool(answer_output.answer),
+                    error=answer_output.error,
+                )
+            except Exception as exc:
+                answer_output = AnswerGenerationOutput(
+                    answer="Error generating answer. Please try again.",
+                    timing_ms=0.0,
+                    llm_stats={"llm_calls": 0, "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "model": getattr(self.llm, "model", "unknown")},
+                    error=f"Answer generation failed: {exc}",
+                )
+                self.logger.log_stage("stage_failed", run_request_id, "answer_generation", error=answer_output.error)
 
         status = self._status_from_outputs(
             sql_gen_output=sql_gen_output,

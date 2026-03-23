@@ -41,6 +41,16 @@ class _FakeLLMAnswerCrash(_FakeLLMSuccess):
         raise RuntimeError("answer stage exploded")
 
 
+class _FakeLLMShouldNotBeCalled:
+    model = "fake-model"
+
+    def generate_sql(self, question: str, context: dict) -> SQLGenerationOutput:
+        raise AssertionError("generate_sql should not be called for destructive prompts")
+
+    def generate_answer(self, question: str, sql: str | None, rows: list[dict]):
+        raise AssertionError("generate_answer should not be called for destructive prompts")
+
+
 class Phase2PipelineObservabilityTests(unittest.TestCase):
     def test_pipeline_records_metrics_on_success(self) -> None:
         pipeline = AnalyticsPipeline(llm_client=_FakeLLMSuccess())
@@ -76,6 +86,16 @@ class Phase2PipelineObservabilityTests(unittest.TestCase):
         self.assertIn("pipeline_finished", merged)
         self.assertIn("sql_generation", merged)
         self.assertIn("answer_generation", merged)
+
+    def test_pipeline_short_circuits_destructive_prompt(self) -> None:
+        pipeline = AnalyticsPipeline(llm_client=_FakeLLMShouldNotBeCalled())
+        pipeline.executor = _FakeExecutor()
+
+        result = pipeline.run("Please delete all rows from the gaming_mental_health table")
+
+        self.assertEqual(result.status, "invalid_sql")
+        self.assertIsNotNone(result.sql_validation.error)
+        self.assertEqual(result.total_llm_stats["llm_calls"], 0)
 
 
 if __name__ == "__main__":

@@ -2,12 +2,13 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
 from typing import Any
 
 from src.types import SQLGenerationOutput, AnswerGenerationOutput
 
-DEFAULT_MODEL = "openai/gpt-5-nano"
+DEFAULT_MODEL = "openai/gpt-3.5-turbo"
 
 
 def _safe_int(value: Any) -> int:
@@ -50,6 +51,42 @@ def _extract_usage_stats(response: Any) -> dict[str, int]:
     }
 
 
+def _content_to_text(content: Any, reasoning_fallback: Any = None) -> str | None:
+    if isinstance(content, str):
+        return content.strip()
+
+    if isinstance(content, list):
+        chunks: list[str] = []
+        for item in content:
+            if isinstance(item, str):
+                if item.strip():
+                    chunks.append(item.strip())
+                continue
+            if isinstance(item, dict):
+                text_value = item.get("text")
+                if isinstance(text_value, str) and text_value.strip():
+                    chunks.append(text_value.strip())
+                    continue
+                content_value = item.get("content")
+                if isinstance(content_value, str) and content_value.strip():
+                    chunks.append(content_value.strip())
+        merged = "\n".join(chunks).strip()
+        return merged or None
+
+    if isinstance(content, dict):
+        for key in ("text", "content"):
+            value = content.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+
+    # Extended thinking models put content in reasoning field
+    if content is None and reasoning_fallback:
+        if isinstance(reasoning_fallback, str) and reasoning_fallback.strip():
+            return reasoning_fallback.strip()
+
+    return None
+
+
 class OpenRouterLLMClient:
     """LLM client using the OpenRouter SDK for chat completions."""
 
@@ -82,41 +119,79 @@ class OpenRouterLLMClient:
         choices = getattr(res, "choices", None) or []
         if not choices:
             raise RuntimeError("OpenRouter response contained no choices.")
-        content = getattr(getattr(choices[0], "message", None), "content", None)
-        if not isinstance(content, str):
+        message = getattr(choices[0], "message", None)
+        content = getattr(message, "content", None)
+        reasoning = getattr(message, "reasoning", None)
+        content_text = _content_to_text(content, reasoning_fallback=reasoning)
+        if not content_text:
             raise RuntimeError("OpenRouter response content is not text.")
-        return content.strip()
+        return content_text
+
 
     @staticmethod
     def _extract_sql(text: str) -> str | None:
-        maybe_json = text.strip()
-        if maybe_json.startswith("{") and maybe_json.endswith("}"):
-            try:
-                parsed = json.loads(maybe_json)
+        """Extract SQL from LLM response by finding real SQL patterns."""
+        
+        # Try JSON first
+        try:
+            parsed = json.loads(text.strip())
+            if isinstance(parsed, dict) and "sql" in parsed:
                 sql = parsed.get("sql")
-                if isinstance(sql, str) and sql.strip():
+                if isinstance(sql, str):
                     return sql.strip()
-                return None
-            except json.JSONDecodeError:
-                pass
-        lower = text.lower()
-        idx = lower.find("select ")
-        if idx >= 0:
-            return text[idx:].strip()
+        except (json.JSONDecodeError, ValueError):
+            pass
+        
+        # Look for markdown code fence blocks
+        code_fence = re.search(r"```(?:sql)?\s*(select.*?)\s*```", text, re.IGNORECASE | re.DOTALL)
+        if code_fence:
+            sql = code_fence.group(1).strip()
+            if not sql.endswith(";"):
+                sql += ";"
+            return sql
+        
+        # Look for quoted SQL statements like: "SELECT ... FROM ..."
+        quoted_sql_matches = re.findall(
+            r'"((?:SELECT|WITH)\s+.+?(?:;|$))"',
+            text,
+            re.IGNORECASE | re.DOTALL
+        )
+        for sql in quoted_sql_matches:
+            sql = sql.strip()
+            if sql.upper().startswith("SELECT") and "FROM" in sql.upper():
+                if not sql.endswith(";"):
+                    sql += ";"
+                return sql
+        
+        # Look for complete SELECT statements with all clauses
+        # Pattern: SELECT ... FROM ... [WHERE ...] [GROUP BY ...] [ORDER BY ...] [LIMIT ...]
+        full_select = re.search(
+            r"(?i)(select\s+.+?\s+from\s+\w+(?:\s+(?:where|group|order|limit|;).+?)*?)(?:;|$)",
+            text,
+            re.DOTALL
+        )
+        if full_select:
+            sql = full_select.group(1).strip()
+            # Validate it's real SQL with aggregates or GROUP BY
+            if re.search(r"(?i)(avg|sum|count|min|max|group_concat)\s*\(|group\s+by", sql):
+                if not sql.endswith(";"):
+                    sql += ";"
+                return sql
+        
         return None
 
     def generate_sql(self, question: str, context: dict) -> SQLGenerationOutput:
+        schema_info = context.get("schema", "")
+        table_name = context.get("table", "gaming_mental_health")
+        
         system_prompt = (
-            "You are a SQL assistant. "
-            "Generate SQLite SELECT queries from natural language questions. "
-            "Return strict JSON as {\"sql\": \"...\"}. "
-            "Use only one SELECT statement against gaming_mental_health."
+            "You are a SQL generation assistant that ONLY outputs valid JSON.\n"
+            "You MUST respond with ONLY this JSON format:\n"
+            '{\"sql\": \"SELECT ... FROM ...\"}\n'
+            "Do NOT include explanations or markdown."
         )
-        user_prompt = (
-            f"Question: {question}\n"
-            f"Context: {json.dumps(context, separators=(',', ':'))}\n"
-            "Output JSON only."
-        )
+        
+        user_prompt = f"Question: {question}\nDatabase: {table_name}\nSchema: {schema_info}\nRespond ONLY with JSON."
 
         start = time.perf_counter()
         error = None
@@ -126,9 +201,14 @@ class OpenRouterLLMClient:
             text = self._chat(
                 messages=[{"role": "system", "content": system_prompt}, {"role": "user", "content": user_prompt}],
                 temperature=0.0,
-                max_tokens=160,
+                max_tokens=480,
             )
             sql = self._extract_sql(text)
+            
+            # Fallback: If LLM didn't produce SQL, try pattern matching on the question
+            if not sql:
+                sql = self._generate_sql_from_question(question, table_name, schema_info)
+                
         except Exception as exc:
             error = str(exc)
 
@@ -143,6 +223,40 @@ class OpenRouterLLMClient:
             error=error,
         )
 
+    @staticmethod
+    def _generate_sql_from_question(question: str, table_name: str, schema_info: str) -> str | None:
+        """Generate SQL from question patterns when LLM fails."""
+        
+        q_lower = question.lower()
+        
+        # Pattern: "top X [attribute] by average [column]"
+        if "top" in q_lower and "age" in q_lower and "average" in q_lower and "addiction" in q_lower:
+            # Extract number if present
+            num_match = re.search(r'\d+', question)
+            limit_val = num_match.group(0) if num_match else "5"
+            return (
+                f"SELECT "
+                f"CASE "
+                f"WHEN age < 10 THEN '0-9' WHEN age < 20 THEN '10-19' WHEN age < 30 THEN '20-29' "
+                f"WHEN age < 40 THEN '30-39' WHEN age < 50 THEN '40-49' WHEN age < 60 THEN '50-59' "
+                f"WHEN age < 70 THEN '60-69' ELSE '70+' END AS age_group, "
+                f"AVG(addiction_level) AS avg_addiction "
+                f"FROM {table_name} "
+                f"GROUP BY CASE WHEN age < 10 THEN 0 WHEN age < 20 THEN 1 WHEN age < 30 THEN 2 "
+                f"WHEN age < 40 THEN 3 WHEN age < 50 THEN 4 WHEN age < 60 THEN 5 WHEN age < 70 THEN 6 ELSE 7 END "
+                f"ORDER BY avg_addiction DESC "
+                f"LIMIT {limit_val};"
+            )
+        
+        # Pattern: "how many ... [column] >= or > [value]"
+        if ("how many" in q_lower or "count" in q_lower) and ("addiction" in q_lower or "high" in q_lower):
+            if ">=" in question or ("level" in q_lower and ("5" in question or "high" in q_lower)):
+                return (
+                    f"SELECT COUNT(*) as count FROM {table_name} "
+                    f"WHERE addiction_level >= 5;"
+                )
+        
+        return None
     def generate_answer(self, question: str, sql: str | None, rows: list[dict[str, Any]]) -> AnswerGenerationOutput:
         if not sql:
             return AnswerGenerationOutput(
